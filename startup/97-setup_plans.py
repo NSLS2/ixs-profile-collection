@@ -12,7 +12,8 @@ from bluesky.callbacks import LiveFit
 from bluesky.callbacks.mpl_plotting import LiveGrid
 from tabulate import tabulate
 from utils.beamline_setup import (
-    Step, beamline_setup_plan, print_step_table, beamline_setup_usage)
+    Step, beamline_setup_plan, print_step_table, beamline_setup_usage,
+    list_reports, read_report, format_summary)
 from utils.mcm_alignment import (
     McmAlignConfig, CorrectionLimitError, HRM_IN, HRM_OUT, CONVERGED, CORRECT,
     classify_hrm_state, hrm_measurement_settings, decide_analyzer_move,
@@ -1071,13 +1072,35 @@ def _cam1_apply_settings():
         yield from bps.mv(_cam1_signal(path), value)
 
 
+_ENUM_WORDS = {'enable': 1, 'yes': 1, 'on': 1, 'acquire': 1, 'continuous': 2,
+               'disable': 0, 'no': 0, 'off': 0, 'done': 0, 'single': 0, 'multiple': 1}
+
+
+def _signal_number(sig):
+    """Read a signal as a number. Enum PVs may return strings ('Enable', 'Yes').
+
+    Tries the raw value first, then a small word table. An unknown string raises
+    ValueError that shows the raw value.
+    """
+    try:
+        raw = sig.get(as_string=False)
+    except TypeError:
+        raw = sig.get()
+    if isinstance(raw, str):
+        word = raw.strip().lower()
+        if word in _ENUM_WORDS:
+            return _ENUM_WORDS[word]
+        return float(raw)       # numeric text, else ValueError naming the raw value
+    return float(raw)
+
+
 def _cam1_verify_settings():
     """Read every camera setting back. Raise AlignmentFailure on any mismatch."""
     bad = []
     for path, value, tol in CAM1_SETTINGS:
         try:
-            got = _cam1_signal(path).get()
-            if abs(float(got) - value) > tol:
+            got = _signal_number(_cam1_signal(path))
+            if abs(got - value) > tol:
                 bad.append(f'{path}={got} (expected {value})')
         except Exception as exc:
             bad.append(f'{path} unreadable ({exc!r})')
@@ -1088,7 +1111,7 @@ def _cam1_verify_settings():
 def _cam1_stop():
     """Stop the XBPM1 camera acquisition and verify it by readback."""
     yield from bps.mv(cam1.cam.acquire, 0)
-    if cam1.cam.acquire.get() != 0:
+    if _signal_number(cam1.cam.acquire) != 0:
         raise AlignmentFailure('XBPM1 camera acquisition did not stop.')
 
 
@@ -1241,8 +1264,10 @@ def LocalBumpSetup(silent=False, keep_in_beam=False):
 CCR_THE_FWHM = (110.0, 130.0)      # cfth units (urad)
 CCR_THE_MIN_CONTRAST = 0.8
 CCR_THE_MIN_INTENSITY = 3.2e6
-CCR_Y_MIN_CONTRAST = 0.85
-CCR_Y_MIN_INTENSITY = 3.0e6
+CCR_Y_MIN_CONTRAST = 0.8         # D23 and D24 (provisional)
+CCR_Y_D23_MIN_INTENSITY = None   # not set yet: intensity check skipped
+CCR_Y_D24_MIN_INTENSITY = None
+CCR_Y_MAX_CENTRE_DIFF = 0.02     # mm, between the D23 and D24 centres
 CCR_CHI_MIN_CONTRAST = 0.8
 CCR_CHI_MIN_INTENSITY = 1.0e6
 
@@ -1276,7 +1301,7 @@ def _ccr_validate(label, stats, min_contrast, min_intensity, fwhm_range=None):
     if cen is None or ymax is None or contrast is None or (
             fwhm_range is not None and fwhm is None):
         _ccr_fail(f'{label} scan returned invalid results ({diag})')
-    if not ymax > min_intensity:
+    if min_intensity is not None and not ymax > min_intensity:
         _ccr_fail(f'{label} maximum intensity {ymax:.3e} not above '
                   f'{min_intensity:.1e} ({diag})')
     if fwhm_range is not None and not fwhm_range[0] <= fwhm <= fwhm_range[1]:
@@ -1293,9 +1318,16 @@ def _ccr_the_validate(stats):
                          CCR_THE_MIN_INTENSITY, CCR_THE_FWHM)
 
 
-def _ccr_y_validate(stats):
-    return _ccr_validate('C crystal Y', stats, CCR_Y_MIN_CONTRAST,
-                         CCR_Y_MIN_INTENSITY)
+def _ccr_y_validate(stats_d23, stats_d24):
+    """Validate D23 and D24; return the averaged centre. Fail if centres differ > 0.02."""
+    c23, _, _ = _ccr_validate('C crystal Y D23', stats_d23, CCR_Y_MIN_CONTRAST,
+                              CCR_Y_D23_MIN_INTENSITY)
+    c24, _, _ = _ccr_validate('C crystal Y D24', stats_d24, CCR_Y_MIN_CONTRAST,
+                              CCR_Y_D24_MIN_INTENSITY)
+    if abs(c23 - c24) > CCR_Y_MAX_CENTRE_DIFF + 1e-12:
+        _ccr_fail(f'C crystal Y centres differ: D23 {c23:.4f}, D24 {c24:.4f} '
+                  f'(more than {CCR_Y_MAX_CENTRE_DIFF} mm)')
+    return (c23 + c24) / 2
 
 
 def _ccr_chi_validate(stats):
@@ -1310,19 +1342,61 @@ def _ccr_check_hrm():
         _ccr_fail('HRM is in the beam')
 
 
-def ccr_setup_prep():
-# Prepares the URA for the C crystal setup
+CCR_ACYY_RAISE_BELOW = 1.0      # mm: acyy below this is raised by CCR_ACYY_RAISE
+CCR_ACYY_RAISE = 4.0            # mm
+CCR_ACYY_WINDOW = (4.6, 4.9)    # mm, required acyy range (inclusive)
+CCR_WHL_POS = 0.0
+CCR_ANPD_POS = 40.0
+CCR_DET_TOL = 0.1
+
+
+def ccr_setup_prep(state=None):
+    """Prepare the URA for the C crystal setup; self-contained (needs no earlier step).
+
+    Order: airpad / em_range / tth; acyy (raised by 4 mm if below 1 mm, then must be in
+    4.6..4.9 mm); whl 0 and anpd 40; analyzer slits; D21 intensity check (last).
+    state['acyy_start'] records the starting acyy if it was raised, so the caller can
+    put it back on failure.
+    """
     yield from bps.mv(airpad, 1)
     yield from bps.mv(det2.em_range, 0)
     yield from bps.mv(spec.tth, 0)
+
     acyy = anc_xtal.read()['anc_xtal_y']['value']
-    if acyy < 5:
-        _ccr_fail('URA Y-position (acyy) is too low')
+    if acyy < CCR_ACYY_RAISE_BELOW:
+        if state is not None:
+            state['acyy_start'] = acyy
+        yield from bps.mvr(anc_xtal.y, CCR_ACYY_RAISE)
+        acyy = anc_xtal.read()['anc_xtal_y']['value']
+        print(f'URA raised: acyy -> {acyy:.3f} mm')
+    low, high = CCR_ACYY_WINDOW
+    if not low <= acyy <= high:
+        _ccr_fail(f'URA Y-position (acyy) = {acyy:.3f} mm, required {low} to {high} mm')
+
+    yield from bps.mv(whl, CCR_WHL_POS, anpd, CCR_ANPD_POS)
+    w, d = whl.position, anpd.position
+    if abs(w - CCR_WHL_POS) > CCR_DET_TOL or abs(d - CCR_ANPD_POS) > CCR_DET_TOL:
+        _ccr_fail(f'whl = {w:.3f} (target {CCR_WHL_POS}), anpd = {d:.3f} '
+                  f'(target {CCR_ANPD_POS}), tolerance {CCR_DET_TOL}')
 
     yield from bps.mv(analyzer_slits.top, 0.1, analyzer_slits.bottom, -0.1, analyzer_slits.outboard, 1, analyzer_slits.inboard, -1)
     d21cnt = det2.current1.mean_value.read()['det2_current1_mean_value']['value']
     if d21cnt < 1.0e5:
         _ccr_fail('low intensity on D21')
+
+
+def _ccr_restore_acyy(state):
+    """Put acyy back to its starting value if ccr_setup_prep raised it."""
+    start = state.get('acyy_start')
+    if start is None:
+        return
+    try:
+        yield from bps.mv(anc_xtal.y, start)
+        print(f'URA put back: acyy -> {start:.3f} mm')
+    except (RequestAbort, RequestStop):
+        raise
+    except Exception as exc:
+        print(f'WARNING: acyy not put back to {start}: {exc!r}')
 
 
 #*******************************************************************************************************
@@ -1350,8 +1424,8 @@ def ccr_the_setup():
 
 
 #*******************************************************************************************************
-def _ccr_setup_body(s1, s2, s3):
-    yield from ccr_setup_prep()
+def _ccr_setup_body(s1, s2, s3, state=None):
+    yield from ccr_setup_prep(state)
 
     # C crystal Theta alignment
     if s1 != 0:
@@ -1366,12 +1440,12 @@ def _ccr_setup_body(s1, s2, s3):
     if s2 != 0:
         print('\n')
         print('Setting up the C crystal Y-position\n')
-        yield from bps.mv(det2.em_range, 1)
+        yield from bps.mv(det2.em_range, 0)
         yield from bps.sleep(1)
         yield from bps.mv(whl, 2, anpd, -145)
         yield from bps.mv(analyzer_slits.top, 0.04, analyzer_slits.bottom, -0.04)
-        res = yield from dscan(anc_xtal.y, -0.3, 0.3, 61, det2, 1, det_ch=[0])
-        p_cen, _, _ = _ccr_y_validate(res[0])
+        res = yield from dscan(anc_xtal.y, -0.3, 0.3, 61, det2, 1, det_ch=[2, 3])
+        p_cen = _ccr_y_validate(res[0], res[1])
         yield from bps.mv(anc_xtal.y, p_cen)
         yield from bps.mv(analyzer_slits.top, 0.1, analyzer_slits.bottom, -0.1)
 
@@ -1412,7 +1486,18 @@ def ccr_setup(s1=0, s2=0, s3=0):
         return
 
     _ccr_check_hrm()  # before any motion, outside the restore wrapper
-    yield from bpp.finalize_wrapper(_ccr_setup_body(s1, s2, s3), ccr_setup_post())
+    state = {}
+
+    def body():
+        try:
+            yield from _ccr_setup_body(s1, s2, s3, state)
+        except (RequestAbort, RequestStop):
+            raise
+        except Exception:
+            yield from _ccr_restore_acyy(state)    # failure: put acyy back
+            raise
+
+    yield from bpp.finalize_wrapper(body(), ccr_setup_post())
     print('\n')
     print('C crystal alignment finished\n')
 
@@ -1431,7 +1516,7 @@ def _wcr_validate(x, y, initial_pos, uid):
     contrast = (ymax - ymin) / (ymax + ymin) if (ymax + ymin) != 0 else None
     try:
         x_pos, y_fit = calculate_max_value(
-            uid=uid, x='analyzer.wfth', y=WCR_FIELD, sampling=100)
+            uid=uid, x=analyzer.wfth.name, y=WCR_FIELD, sampling=100)
         x_pos, y_fit = float(x_pos), float(y_fit)
     except Exception as exc:
         raise AlignmentFailure(
@@ -1473,8 +1558,9 @@ def wcr_setup():
             raise AlignmentFailure('No Start document captured for the analyzer.wfth scan.')
         try:
             flush_tiled()
-            table = trc[uid]['primary'].read(['analyzer.wfth', WCR_FIELD])
-            x = table['analyzer.wfth'].values
+            wfth_col = analyzer.wfth.name   # dataset column, e.g. 'analyzer_wfth'
+            table = trc[uid]['primary'].read([wfth_col, WCR_FIELD])
+            x = table[wfth_col].values
             y = table[WCR_FIELD].values
         except Exception as exc:
             raise AlignmentFailure(
@@ -1831,21 +1917,148 @@ def _bpm1_tiff_setup(tiff):
     for label, sig, want in (('write_mode', tiff.write_mode, 0),
                              ('auto_save', tiff.auto_save, 0),
                              ('auto_increment', tiff.auto_increment, 1)):
-        if int(sig.get()) != want:
+        if _signal_number(sig) != want:
             bad.append(f'{label}={sig.get()} (expected {want})')
     if bad:
         raise RuntimeError('TIFF settings not as required: ' + '; '.join(bad))
 
 
-def bpm1_orbit_image(report_dir=BEAMLINE_SETUP_REPORT_DIR):
+BPM1_IMAGE_PREFIX = 'XF:10IDA-BI{BPM1-Cam:1}image1:'
+BPM1_IMAGE_BASENAME = 'bpm1'
+BPM1_IMAGE_FRAME_TIMEOUT_S = 5.0
+BPM1_IMAGE_READ_TIMEOUT_S = 10.0
+
+
+class Bpm1Image(Device):
+    """Image1 plugin of the XBPM1 camera (created only when the image is taken)."""
+    enable = Cpt(EpicsSignalWithRBV, 'EnableCallbacks')
+    array_data = Cpt(EpicsSignalRO, 'ArrayData')
+    size0 = Cpt(EpicsSignalRO, 'ArraySize0_RBV')
+    size1 = Cpt(EpicsSignalRO, 'ArraySize1_RBV')
+    size2 = Cpt(EpicsSignalRO, 'ArraySize2_RBV')
+    unique_id = Cpt(EpicsSignalRO, 'UniqueId_RBV')
+
+
+def _bpm1_next_paths(directory):
+    """Return (tif_path, png_path) with the next free number in directory."""
+    import re
+    os.makedirs(directory, exist_ok=True)
+    used = [int(m.group(1)) for f in os.listdir(directory)
+            if (m := re.fullmatch(re.escape(BPM1_IMAGE_BASENAME) + r'_(\d+)\.(?:tif|png)', f))]
+    n = max(used, default=0) + 1
+    stem = os.path.join(directory, f'{BPM1_IMAGE_BASENAME}_{n:03d}')
+    return stem + '.tif', stem + '.png'
+
+
+# PNG crop box: columns from the left, rows counted from the BOTTOM (camera screen).
+BPM1_CROP_COLUMNS = (450, 1250)
+BPM1_CROP_ROWS = (320, 900)
+# Drawing aliases of the bump targets: BUMP_CENTROID_X is a row counted from the image
+# top, BUMP_CENTROID_Y is a column counted from the left.
+BUMP_TARGET_ROW = BUMP_CENTROID_X
+BUMP_TARGET_COLUMN = BUMP_CENTROID_Y
+
+
+def _bpm1_make_figure(frame, cx, cy, marks=True):
+    """Build the cropped, marked figure. Returns (fig, info).
+
+    The image is not flipped (origin='upper'); the vertical axis is labelled from the
+    bottom (screen row = H - array row) and keeps the original pixel numbers.
+    cx is the centroid row from the top (centr[1]); cy is its column (centr[0]).
+    """
+    from matplotlib.figure import Figure
+    height, width = frame.shape[:2]
+    c0, c1 = max(0, BPM1_CROP_COLUMNS[0]), min(width, BPM1_CROP_COLUMNS[1])
+    r0 = max(0, height - BPM1_CROP_ROWS[1])        # array rows from the top
+    r1 = min(height, height - BPM1_CROP_ROWS[0])
+    clamped = ((c0, c1) != tuple(BPM1_CROP_COLUMNS)
+               or (height - r1, height - r0) != tuple(BPM1_CROP_ROWS))
+    no_overlap = c1 <= c0 or r1 <= r0
+    if no_overlap:                      # never lose the picture: show the whole frame
+        c0, c1, r0, r1, clamped = 0, width, 0, height, True
+    bottom, top = height - r1, height - r0         # screen rows
+    fig = Figure(figsize=(9, 6))
+    ax = fig.subplots()
+    ax.imshow(frame[r0:r1, c0:c1], cmap='gray', origin='upper',
+              extent=(c0, c1, bottom, top))
+    omitted = []
+    for label, col, row, style, size in (
+            ('target', BUMP_TARGET_COLUMN, BUMP_TARGET_ROW, 'g+', 18),
+            ('centroid', cy, cx, 'rx', 14)) if marks else ():
+        if c0 <= col <= c1 and r0 <= row <= r1:
+            ax.plot([col], [height - row], style, ms=size, mew=2,
+                    label=f'{label} (col {col:.1f}, row {row:.1f} from top)')
+        else:
+            omitted.append(label)
+    note = f'  [{", ".join(omitted)} outside the crop]' if omitted else ''
+    note += '  [crop box outside the frame: full frame shown]' if no_overlap else (
+        '  [crop clamped to the frame]' if clamped else '')
+    ax.set_xlabel('column (from left)')
+    ax.set_ylabel('row (from bottom)')
+    ax.set_title(f'XBPM1 deviation: {cy - BUMP_TARGET_COLUMN:+.1f} columns, '
+                 f'{cx - BUMP_TARGET_ROW:+.1f} rows{note}' if marks
+                 else f'XBPM1 image{note}', fontsize=9)
+    if ax.get_legend_handles_labels()[0]:
+        ax.legend(loc='upper right', fontsize=8)
+    info = {'columns': [c0, c1], 'rows_from_bottom': [bottom, top],
+            'omitted': omitted, 'clamped': clamped}
+    return fig, info
+
+
+def _bpm1_write_files(frame, tif_path, png_path, cx, cy, marks=True):
+    """Write the full raw frame as TIFF (never overwriting) and a cropped marked PNG.
+
+    Returns the crop info dict.
+    """
+    import tifffile
+    with open(tif_path, 'xb') as fh:
+        tifffile.imwrite(fh, frame)
+    fig, info = _bpm1_make_figure(frame, cx, cy, marks)
+    fig.savefig(png_path, dpi=100)
+    return info
+
+
+def _bpm1_image1_capture(state, result, report_dir, cx, cy, marks=True):
+    """Read the last Image1 frame and write TIFF + PNG. Raises on any problem."""
+    img = Bpm1Image(BPM1_IMAGE_PREFIX, name='bpm1_image')
+    img.wait_for_connection(timeout=5)
+    state['image1'] = img
+    state['image1_enable_prev'] = int(_signal_number(img.enable))
+    yield from bps.mv(img.enable, 1)
+    uid0 = int(img.unique_id.get())
+    waited = 0.0
+    while int(img.unique_id.get()) == uid0:
+        if waited >= BPM1_IMAGE_FRAME_TIMEOUT_S:
+            raise RuntimeError('no new frame reached the Image1 plugin')
+        yield from bps.sleep(0.2)
+        waited += 0.2
+    w, h = int(img.size0.get()), int(img.size1.get())
+    depth = int(img.size2.get())
+    data = np.asarray(img.array_data.get(timeout=BPM1_IMAGE_READ_TIMEOUT_S))
+    shape = (depth, h, w) if depth > 0 else (h, w)
+    if w <= 0 or h <= 0 or data.size != int(np.prod(shape)):
+        raise RuntimeError(f'Image1 array size {data.size} does not match {shape}')
+    frame = data.reshape(shape)
+    tif_path, png_path = _bpm1_next_paths(BPM1_IMAGE_DIR)
+    crop = _bpm1_write_files(frame, tif_path, png_path, cx, cy, marks)
+    result.update(
+        image_path=tif_path, image_path_relative=os.path.relpath(tif_path, report_dir),
+        image_png_relative=os.path.relpath(png_path, report_dir),
+        image_shape=list(shape), image_source='image1', image_png_crop=crop,
+        frame_unique_id=int(img.unique_id.get()), image_note='')
+
+
+def bpm1_orbit_image(report_dir=BEAMLINE_SETUP_REPORT_DIR, marks=True):
     """Read back the orbit and save the last XBPM1 camera frame (camera still acquiring).
 
     Raises AlignmentFailure if the camera settings are not as required. A failure
     to save the image only records image_path=None and an image_note. The TIFF
     callbacks are restored and the camera acquisition is always stopped afterwards.
+    marks=False draws no target/centroid marks on the PNG.
     Returns a JSON-safe dict for the report.
     """
-    state = {'tiff': None, 'enable_prev': None, 'camera_touched': True, 'ok': False}
+    state = {'tiff': None, 'enable_prev': None, 'camera_touched': True, 'ok': False,
+             'image1': None, 'image1_enable_prev': None}
     result = {}
 
     def body():
@@ -1866,41 +2079,61 @@ def bpm1_orbit_image(report_dir=BEAMLINE_SETUP_REPORT_DIR):
             centroid_deviation={'x': cx - BUMP_CENTROID_X, 'y': cy - BUMP_CENTROID_Y},
             image_max=float(cam1.stats1.max_value.get()),
             image_path=None, image_path_relative=None, image_note='')
+        result['image_source'] = None
+        note1 = ''
         try:
-            tiff = Bpm1Tiff(BPM1_TIFF_PREFIX, name='bpm1_tiff')
-            tiff.wait_for_connection(timeout=5)
-            state['tiff'] = tiff
-            yield from _bpm1_tiff_setup(tiff)
-            state['enable_prev'] = tiff.enable.get()
-            yield from bps.mv(tiff.enable, 1)
-            yield from bps.sleep(BPM1_FRAME_WAIT_S)
-            try:
-                result['frame_unique_id'] = int(tiff.unique_id.get())
-            except Exception:
-                result['frame_unique_id'] = None
-            yield from bps.mv(tiff.write_file, 1)
-            full = str(tiff.full_name.get())
-            if not full:
-                raise RuntimeError('IOC reported no file name '
-                                   f'(WriteMessage: {tiff.write_message.get()!r})')
-            result['image_path'] = full
-            result['image_path_relative'] = os.path.relpath(full, report_dir)
-            for _ in range(int(BPM1_FILE_WAIT_S / 0.5) + 1):
-                if os.path.exists(full):
-                    break
-                yield from bps.sleep(0.5)
-            else:
-                result['image_note'] = 'file not visible from this host'
+            yield from _bpm1_image1_capture(state, result, report_dir, cx, cy, marks)
         except (RequestAbort, RequestStop):
             raise
         except Exception as exc:
-            result['image_path'] = result['image_path_relative'] = None
-            result['image_note'] = f'image not saved: {exc!r}'
-            print(f'WARNING: XBPM1 {result["image_note"]}')
+            note1 = f'Image1 route failed: {exc!r}'
+            print(f'WARNING: XBPM1 {note1}; trying the IOC TIFF route')
+        if result['image_source'] is None:
+            try:
+                tiff = Bpm1Tiff(BPM1_TIFF_PREFIX, name='bpm1_tiff')
+                tiff.wait_for_connection(timeout=5)
+                state['tiff'] = tiff
+                yield from _bpm1_tiff_setup(tiff)
+                state['enable_prev'] = int(_signal_number(tiff.enable))
+                yield from bps.mv(tiff.enable, 1)
+                yield from bps.sleep(BPM1_FRAME_WAIT_S)
+                try:
+                    result['frame_unique_id'] = int(tiff.unique_id.get())
+                except Exception:
+                    result['frame_unique_id'] = None
+                yield from bps.mv(tiff.write_file, 1)
+                full = str(tiff.full_name.get())
+                if not full:
+                    raise RuntimeError('IOC reported no file name '
+                                       f'(WriteMessage: {tiff.write_message.get()!r})')
+                result['image_path'] = full
+                result['image_source'] = 'ioc_tiff'
+                result['image_path_relative'] = os.path.relpath(full, report_dir)
+                for _ in range(int(BPM1_FILE_WAIT_S / 0.5) + 1):
+                    if os.path.exists(full):
+                        break
+                    yield from bps.sleep(0.5)
+                else:
+                    result['image_note'] = 'file not visible from this host'
+            except (RequestAbort, RequestStop):
+                raise
+            except Exception as exc:
+                result['image_path'] = result['image_path_relative'] = None
+                result['image_note'] = (note1 + f'; IOC TIFF route: {exc!r}'
+                                        if note1 else f'image not saved: {exc!r}')
+                print(f'WARNING: XBPM1 {result["image_note"]}')
         state['ok'] = True
 
     def cleanup():
         problems = []
+        img = state['image1']
+        if img is not None and state['image1_enable_prev'] is not None:
+            try:
+                yield from bps.mv(img.enable, state['image1_enable_prev'])
+            except (RequestAbort, RequestStop):
+                raise
+            except Exception as exc:
+                problems.append(f'Image1 callbacks not restored: {exc!r}')
         tiff = state['tiff']
         if tiff is not None and state['enable_prev'] is not None:
             try:
@@ -1926,23 +2159,88 @@ def bpm1_orbit_image(report_dir=BEAMLINE_SETUP_REPORT_DIR):
     return result
 
 
+def bpm1_image_crl_in(report_dir=BEAMLINE_SETUP_REPORT_DIR):
+    """Move XBPM1 to the YAG, take an image with the step 9 camera conditions (no marks,
+    no intensity check), then move the foil back to 0 mm.
+
+    Raises AlignmentFailure for a YAG position or camera-setting mismatch. The camera
+    is stopped and the foil moved back on every path. Returns the image result dict.
+    """
+    state = {'camera_started': False, 'ok': False}
+    result = {}
+
+    def body():
+        result['foil_before'] = float(bpm1_diag.position)
+        yield from _xbpm1_yag_in()
+        state['camera_started'] = True
+        yield from _cam1_apply_settings()
+        _cam1_verify_settings()
+        cam1.cam.acquire.set(1)
+        yield from bps.sleep(CAM1_SETTLE_S)
+        res = yield from bpm1_orbit_image(report_dir, marks=False)
+        result.update(res)
+        state['ok'] = True
+
+    def cleanup():
+        for step_plan in ((_cam1_stop() if state['camera_started'] else None),
+                          _xbpm1_out()):
+            if step_plan is None:
+                continue
+            try:
+                yield from step_plan
+            except (RequestAbort, RequestStop):
+                raise
+            except Exception as exc:
+                if state['ok']:
+                    raise
+                print(f'bpm1_image_crl_in cleanup problem: {exc!r}')
+        result['foil_restored_to'] = FOIL_OUT_POS
+
+    yield from bpp.finalize_wrapper(body(), cleanup())
+    return result
+
+
 def _no_prompt(*args, **kwargs):
     raise RuntimeError('prompt requested in silent mode')
 
 
-def _alignment_scan_step(keyword):
-    """alignment_scan wrapper: its precondition failures become AlignmentFailure."""
+def _alignment_scan_checked(keyword):
+    failed = []
+    for check in _SCAN_REGISTRY[keyword]['checks']:
+        ok, msg = check()
+        if not ok:
+            failed.append(msg)
+    if failed:
+        raise AlignmentFailure(f'alignment_scan({keyword!r}) conditions not met: '
+                               + ' '.join(failed))
+    yield from alignment_scan(keyword)
+
+
+def _alignment_scan_step(keyword, prepare=None, restore=None, precheck=None):
+    """alignment_scan wrapper: its precondition failures become AlignmentFailure.
+
+    precheck()  plain function run before any motion (raises to refuse).
+    prepare()   plan that sets the state the scan needs.
+    restore()   plan run afterwards, also if the scan fails or is interrupted.
+    """
     def factory():
-        failed = []
-        for check in _SCAN_REGISTRY[keyword]['checks']:
-            ok, msg = check()
-            if not ok:
-                failed.append(msg)
-        if failed:
-            raise AlignmentFailure(f'alignment_scan({keyword!r}) conditions not met: '
-                                   + ' '.join(failed))
-        yield from alignment_scan(keyword)
+        if prepare is None:
+            yield from _alignment_scan_checked(keyword)
+            return
+        if precheck is not None:
+            precheck()
+
+        def body():
+            yield from prepare()
+            yield from _alignment_scan_checked(keyword)
+        yield from bpp.finalize_wrapper(body(), restore())
     return factory
+
+
+def _ccr_scan_prepare():
+    """Same state as ccr_setup: ccr_setup_prep (acyy window, whl 0, anpd 40, airpad,
+    em_range, tth, slits, D21 check)."""
+    yield from ccr_setup_prep()
 
 
 def beamline_setup_step_table(report_dir=BEAMLINE_SETUP_REPORT_DIR, interactive=True,
@@ -1977,6 +2275,10 @@ def beamline_setup_step_table(report_dir=BEAMLINE_SETUP_REPORT_DIR, interactive=
         res = yield from bpm1_orbit_image(report_dir)
         return res
 
+    def image_crl_in():
+        res = yield from bpm1_image_crl_in(report_dir)
+        return res
+
     def mcm_step():
         ask = input if interactive else _no_prompt
         res = yield from mcm_setup(interactive=interactive, ask=ask)
@@ -2007,11 +2309,14 @@ def beamline_setup_step_table(report_dir=BEAMLINE_SETUP_REPORT_DIR, interactive=
         ('DCM setup [dcm_setup]', 'auto', dcm_setup),
         ('CRL y setup [crl_setup]', 'auto', crl_setup),
         ('DCM alignment scan (CRL in)', 'optional', _alignment_scan_step('dcm')),
+        ('XBPM1 image with CRL in [bpm1_diag -> YAG, back to 0]', 'auto', image_crl_in),
         ('MCM alignment [mcm_setup]', 'auto', mcm_step),
         ('MCM alignment scan', 'optional', _alignment_scan_step('mcm')),
         ('Analyzer slits setup [san_setup]', 'auto', san_setup),
         ('C crystal setup [ccr_setup 1 1 0]', 'auto', ccr_step),
-        ('CCR alignment scan', 'optional', _alignment_scan_step('ccr')),
+        ('CCR alignment scan', 'optional',
+         _alignment_scan_step('ccr', _ccr_scan_prepare, ccr_setup_post,
+                              _ccr_check_hrm)),
         ('W crystal setup [wcr_setup]', 'auto', wcr_setup),
         ('WCR alignment scan', 'optional', _alignment_scan_step('wcr')),
         ('HRM in [hrm_in]', 'auto', hrm_in),
@@ -2062,3 +2367,31 @@ def Beamline_Setup_table(start=1, stop=None, optional_scans=False):
 def Beamline_Setup_usage():
     """Print how to use Beamline_Setup."""
     beamline_setup_usage()
+
+
+def Beamline_Setup_reports(report_dir=BEAMLINE_SETUP_REPORT_DIR):
+    """List the saved Beamline_Setup reports, newest first (number = argument of
+    Beamline_Setup_report)."""
+    paths = list_reports(report_dir)
+    if not paths:
+        print(f'No reports in {report_dir}')
+    for n, path in enumerate(paths, start=1):
+        print(f'{-n:4d}  {os.path.basename(path)}')
+
+
+def Beamline_Setup_report(which=-1, show=True, report_dir=BEAMLINE_SETUP_REPORT_DIR):
+    """Print a saved Beamline_Setup report and open its HTML (with the XBPM1 images).
+
+    which: -1 newest, -2 the one before, ... or a path to a .json report.
+    show:  also open the HTML in a browser (if one can be started).
+    """
+    report, json_path, html_path = read_report(which, report_dir)
+    print(format_summary(report))
+    print(f'html report: {html_path}')
+    if show:
+        try:
+            import webbrowser
+            if not webbrowser.open('file://' + html_path):
+                print('No browser could be started; open the html file by hand.')
+        except Exception as exc:
+            print(f'Could not open a browser: {exc!r}')

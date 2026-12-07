@@ -12,7 +12,9 @@ checks are done, so ``start=N`` is NOT a validated way to resume a run.
 
 from __future__ import annotations
 
+import base64
 import datetime
+import html
 import json
 import os
 import time
@@ -211,27 +213,153 @@ def format_summary(report):
             lines.append(f"  step {st['id']} image: "
                          f"{res.get('image_path_relative') or res['image_path']}"
                          + (f" ({res['image_note']})" if res.get("image_note") else ""))
+            if res.get("image_png_relative"):
+                lines.append(f"    marked image: {res['image_png_relative']}")
             if res.get("centroid_deviation") is not None:
                 lines.append(f"    centroid deviation from targets: "
                              f"{res['centroid_deviation']}")
     if report["report_path"]:
         lines.append(f"  report file: {report['report_path']}")
+    if report.get("html_path"):
+        lines.append(f"  html report: {report['html_path']}")
+    if report.get("html_error"):
+        lines.append(f"  HTML REPORT PROBLEM: {report['html_error']}")
     if report["report_error"]:
         lines.append(f"  REPORT NOT SAVED: {report['report_error']}")
     lines.append("=" * 72)
     return "\n".join(lines)
 
 
+_STATUS_COLOURS = {COMPLETED: "#d4edda", FAILED: "#f8d7da", CANCELLED: "#fff3cd",
+                   INTERRUPTED: "#fff3cd", SKIPPED: "#e2e3e5", NOT_RUN: "#f1f1f1"}
+
+
+def _png_data_uri(path):
+    with open(path, "rb") as fh:
+        return "data:image/png;base64," + base64.b64encode(fh.read()).decode("ascii")
+
+
+def format_html(report, base_dir):
+    """Self-contained HTML for a report dict. PNGs named by a step result's
+    image_png_relative (relative to base_dir) are embedded; a missing or unreadable
+    image is replaced by a note. All text is escaped."""
+    esc = lambda v: html.escape("" if v is None else str(v))  # noqa: E731
+    opts = report.get("options", {})
+    rows, images = [], []
+    for st in report.get("steps", []):
+        colour = _STATUS_COLOURS.get(st.get("status"), "#ffffff")
+        elapsed = st.get("elapsed_s")
+        rows.append(
+            f'<tr style="background:{colour}"><td>{esc(st.get("id"))}</td>'
+            f'<td>{esc(st.get("name"))}</td><td>{esc(st.get("status"))}</td>'
+            f'<td>{"" if elapsed is None else format(elapsed, ".2f")}</td>'
+            f'<td>{esc(st.get("reason"))}</td></tr>')
+        res = st.get("result")
+        if not (isinstance(res, dict) and "image_path" in res):
+            continue
+        block = [f"<h3>Step {esc(st.get('id'))}: {esc(st.get('name'))}</h3>"]
+        rel = res.get("image_png_relative")
+        if rel:
+            try:
+                block.append(f'<img alt="XBPM1 image" style="max-width:100%" '
+                             f'src="{_png_data_uri(os.path.join(base_dir, rel))}">')
+            except Exception as exc:
+                block.append(f"<p>PNG not embedded: {esc(type(exc).__name__)}: "
+                             f"{esc(exc)}</p>")
+        else:
+            block.append(f"<p>No image saved. {esc(res.get('image_note'))}</p>")
+        facts = [("TIFF", res.get("image_path")), ("PNG", rel),
+                 ("source", res.get("image_source")), ("shape", res.get("image_shape")),
+                 ("centroid deviation", res.get("centroid_deviation")),
+                 ("orbit x angle", res.get("orbit_x_angle_rbv")),
+                 ("orbit y angle", res.get("orbit_y_angle_rbv")),
+                 ("note", res.get("image_note"))]
+        block.append("<ul>" + "".join(f"<li>{esc(k)}: {esc(v)}</li>"
+                                      for k, v in facts if v not in (None, "")) + "</ul>")
+        images.append("\n".join(block))
+    stopped = report.get("stopped_at")
+    manual = report.get("manual_work", {})
+    head = [f"<h1>Beamline_Setup report: {esc(report.get('outcome')).upper()}</h1>",
+            f"<p>started {esc(report.get('started_at'))}, ended {esc(report.get('ended_at'))}"
+            f" ({esc(report.get('elapsed_s'))} s)<br>"
+            f"range {esc(opts.get('start'))}..{esc(opts.get('stop'))} of "
+            f"{esc(opts.get('table_steps'))}, interactive={esc(opts.get('interactive'))}, "
+            f"optional_scans={esc(opts.get('optional_scans'))}</p>",
+            f"<p><i>{esc(report.get('range_notice'))}</i></p>"]
+    if stopped:
+        head.append(f"<p><b>Stopped at step {esc(stopped.get('id'))} "
+                    f"({esc(stopped.get('name'))}): {esc(stopped.get('status'))} - "
+                    f"{esc(stopped.get('reason'))}</b></p>")
+    if manual.get("incomplete"):
+        head.append("<p><b>MANUAL WORK REMAINS INCOMPLETE: steps "
+                    + esc(", ".join(manual.get("steps", []))) + "</b></p>")
+    for key, label in (("report_error", "REPORT NOT SAVED"), ("html_error", "HTML problem")):
+        if report.get(key):
+            head.append(f"<p><b>{label}: {esc(report[key])}</b></p>")
+    table = ("<table border='1' cellpadding='4' style='border-collapse:collapse'>"
+             "<tr><th>id</th><th>step</th><th>status</th><th>elapsed s</th>"
+             "<th>reason</th></tr>" + "".join(rows) + "</table>")
+    return ("<!DOCTYPE html>\n<html><head><meta charset='utf-8'>"
+            "<title>Beamline_Setup report</title></head><body style='font-family:sans-serif'>"
+            + "\n".join(head) + table + "\n" + "\n".join(images) + "</body></html>\n")
+
+
 def _write_report(report, report_dir, clock):
-    """Write the JSON report to a new unique file; return its path."""
+    """Write the HTML report, then the JSON report, to new unique files.
+
+    An HTML problem is recorded in report['html_error'] and never stops the JSON.
+    Returns the JSON path.
+    """
     stamp = datetime.datetime.fromtimestamp(
         clock(), tz=datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    path = os.path.join(
-        report_dir, f"beamline_setup_{stamp}_{uuid.uuid4().hex[:8]}.json")
+    stem = os.path.join(report_dir, f"beamline_setup_{stamp}_{uuid.uuid4().hex[:8]}")
+    path = stem + ".json"
     report["report_path"] = path
+    try:
+        with open(stem + ".html", "x", encoding="utf-8") as fh:
+            fh.write(format_html(report, report_dir))
+        report["html_path"] = stem + ".html"
+    except Exception as exc:
+        report["html_path"] = None
+        report["html_error"] = f"{type(exc).__name__}: {exc}"
     with open(path, "x", encoding="utf-8") as fh:  # "x": never overwrite
         json.dump(report, fh, indent=2)
     return path
+
+
+def list_reports(report_dir=None):
+    """Saved JSON report paths, newest first (by file name, which starts with the time)."""
+    report_dir = DEFAULT_REPORT_DIR if report_dir is None else os.fspath(report_dir)
+    try:
+        names = [n for n in os.listdir(report_dir)
+                 if n.startswith("beamline_setup_") and n.endswith(".json")]
+    except FileNotFoundError:
+        return []
+    return [os.path.join(report_dir, n) for n in sorted(names, reverse=True)]
+
+
+def read_report(which=-1, report_dir=None):
+    """Load a saved report. which: -1 newest, -2 the one before, ..., or a JSON path.
+
+    Returns (report_dict, json_path, html_path). The HTML is made from the JSON if the
+    report has none (older reports). Raises FileNotFoundError / ValueError.
+    """
+    if isinstance(which, (str, os.PathLike)):
+        path = os.fspath(which)
+    else:
+        if not _is_int(which) or which >= 0:
+            raise ValueError("which must be a negative index (-1 = newest) or a path")
+        paths = list_reports(report_dir)
+        if len(paths) < -which:
+            raise FileNotFoundError(f"no report number {which} in {report_dir}")
+        path = paths[-which - 1]
+    with open(path, encoding="utf-8") as fh:
+        report = json.load(fh)
+    html_path = os.path.splitext(path)[0] + ".html"
+    if not os.path.exists(html_path):
+        with open(html_path, "x", encoding="utf-8") as fh:
+            fh.write(format_html(report, os.path.dirname(path)))
+    return report, path, html_path
 
 
 def _build_report(run, finished):
@@ -257,6 +385,8 @@ def _build_report(run, finished):
         "steps": records,
         "report_path": None,
         "report_error": None,
+        "html_path": None,
+        "html_error": None,
     }
 
 
