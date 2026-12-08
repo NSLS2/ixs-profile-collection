@@ -1683,6 +1683,7 @@ HRM_THRESHOLDS = {
     '2nd': (2.0e6, 0.9, (30.0, 32.0)),
     '3rd': (0.8e5, 0.9, None),
     '4th': (7.0e3, 0.9, (29.0, 32.0)),
+    '5th': (6.0e3, 0.8, (0.6, 0.7)),   # hrm2.uy
 }
 
 
@@ -1729,6 +1730,9 @@ def hrm_setup():
     yield from _hrm_crystal_scan('2nd', hrm2.uif, -70, 70, det4, 2, hrm2.d3, 0)
     yield from _hrm_crystal_scan('3rd', hrm2.dth, -0.01, 0.01, det4, 3, hrm2.d4, 0)
     yield from _hrm_crystal_scan('4th', hrm2.dif, -70, 70, det5, 0, hrm2.d5, 0)
+    # hrm2.uy scan: d5 back to 2 for the scan, then 0 after the peak move.
+    yield from bps.mv(hrm2.d5, 2)
+    yield from _hrm_crystal_scan('5th', hrm2.uy, -0.5, 0.5, det5, 0, hrm2.d5, 0)
 
 
 #*******************************************************************************************************
@@ -2200,6 +2204,39 @@ def bpm1_image_crl_in(report_dir=BEAMLINE_SETUP_REPORT_DIR):
     return result
 
 
+LAMY_PRECONDITIONS = (          # (label, target, tolerance)
+    ('anpd', -90.0, 0.1), ('whl', 7.0, 0.1),
+    ('analyzer_slits.top', 0.1, 0.01), ('analyzer_slits.bottom', -0.1, 0.01),
+    ('analyzer_slits.outboard', 1.0, 0.01), ('analyzer_slits.inboard', -1.0, 0.01))
+
+
+def lam_det_y_step():
+    """Verify the W crystal detector state (nothing is moved), then lam_det_y_setup.
+
+    Raises AlignmentFailure listing every motor outside its tolerance, before lam_det_y
+    moves. lam_det_y_setup restores only lam_det_y on its own failure.
+    """
+    motors = {'anpd': anpd, 'whl': whl, 'analyzer_slits.top': analyzer_slits.top,
+              'analyzer_slits.bottom': analyzer_slits.bottom,
+              'analyzer_slits.outboard': analyzer_slits.outboard,
+              'analyzer_slits.inboard': analyzer_slits.inboard}
+    bad, readbacks = [], {}
+    for label, target, tol in LAMY_PRECONDITIONS:
+        try:
+            pos = float(motors[label].position)
+        except Exception as exc:
+            bad.append(f'{label} unreadable ({exc!r})')
+            continue
+        readbacks[label] = pos
+        if abs(pos - target) > tol:
+            bad.append(f'{label} = {pos:.3f} (required {target:+g} +/-{tol})')
+    if bad:
+        raise AlignmentFailure('Lambda detector Y setup preconditions not met: '
+                               + '; '.join(bad))
+    yield from lam_det_y_setup()
+    return {'lam_det_y': float(lam_det_y.position), 'checked': readbacks}
+
+
 def _no_prompt(*args, **kwargs):
     raise RuntimeError('prompt requested in silent mode')
 
@@ -2243,6 +2280,18 @@ def _ccr_scan_prepare():
     yield from ccr_setup_prep()
 
 
+def _mcm_step_action(interactive):
+    """Run mcm_setup for a table step; failed -> AlignmentFailure, aborted -> OperatorAbort."""
+    ask = input if interactive else _no_prompt
+    res = yield from mcm_setup(interactive=interactive, ask=ask)
+    if res['status'] == 'failed':
+        raise AlignmentFailure(res['reason'])
+    if res['status'] == 'aborted':
+        raise OperatorAbort(res['reason'])
+    return {'status': res['status'], 'axes': res['axes'],
+            'final_positions': res['final_positions']}
+
+
 def beamline_setup_step_table(report_dir=BEAMLINE_SETUP_REPORT_DIR, interactive=True,
                               dcm_warmup_s=150, crl_warmup_s=150,
                               orbit_settle_s=120, hrm_warmup_s=1800):
@@ -2280,14 +2329,8 @@ def beamline_setup_step_table(report_dir=BEAMLINE_SETUP_REPORT_DIR, interactive=
         return res
 
     def mcm_step():
-        ask = input if interactive else _no_prompt
-        res = yield from mcm_setup(interactive=interactive, ask=ask)
-        if res['status'] == 'failed':
-            raise AlignmentFailure(res['reason'])
-        if res['status'] == 'aborted':
-            raise OperatorAbort(res['reason'])
-        return {'status': res['status'], 'axes': res['axes'],
-                'final_positions': res['final_positions']}
+        res = yield from _mcm_step_action(interactive)
+        return res
 
     def ccr_step():
         yield from ccr_setup(1, 1, 0)
@@ -2310,7 +2353,7 @@ def beamline_setup_step_table(report_dir=BEAMLINE_SETUP_REPORT_DIR, interactive=
         ('CRL y setup [crl_setup]', 'auto', crl_setup),
         ('DCM alignment scan (CRL in)', 'optional', _alignment_scan_step('dcm')),
         ('XBPM1 image with CRL in [bpm1_diag -> YAG, back to 0]', 'auto', image_crl_in),
-        ('MCM alignment [mcm_setup]', 'auto', mcm_step),
+        ('MCM alignment (HRM-out) [mcm_setup]', 'auto', mcm_step),
         ('MCM alignment scan', 'optional', _alignment_scan_step('mcm')),
         ('Analyzer slits setup [san_setup]', 'auto', san_setup),
         ('C crystal setup [ccr_setup 1 1 0]', 'auto', ccr_step),
@@ -2319,10 +2362,12 @@ def beamline_setup_step_table(report_dir=BEAMLINE_SETUP_REPORT_DIR, interactive=
                               _ccr_check_hrm)),
         ('W crystal setup [wcr_setup]', 'auto', wcr_setup),
         ('WCR alignment scan', 'optional', _alignment_scan_step('wcr')),
+        ('Lambda detector Y setup [lam_det_y_setup]', 'auto', lam_det_y_step),
         ('HRM in [hrm_in]', 'auto', hrm_in),
         ('HRM warm-up wait', 'auto', wait(hrm_warmup_s, 'HRM warm-up')),
         ('HRM setup [hrm_setup]', 'auto', hrm_setup),
         ('HRM alignment scan', 'optional', _alignment_scan_step('hrm')),
+        ('MCM alignment (HRM-in) [mcm_setup]', 'auto', mcm_step),
     ]
     table, n = [], 0
     for name, kind, factory in entries:
