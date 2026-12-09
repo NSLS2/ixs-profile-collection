@@ -33,6 +33,9 @@ class Backend:
             return 0.0  # Beamline_Setup: DCM warm-up is 0 s when the CRL was already out
         return float(getattr(settings, WAIT_STEPS[step_id]))
 
+    def tiled_client(self):
+        return None
+
     def subscribe(self, callback: Callable):
         return self.RE.subscribe(callback)
 
@@ -60,6 +63,9 @@ class HardwareBackend(Backend):
                      settings.dcm_warmup_s, settings.crl_warmup_s,
                      settings.orbit_settle_s, settings.hrm_warmup_s)
         return catalog_from_table(table)
+
+    def tiled_client(self):
+        return self.ns.get("tiled_reading_client")
 
     def monitor(self, settings):
         ns = self.ns

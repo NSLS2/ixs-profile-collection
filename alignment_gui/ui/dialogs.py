@@ -3,7 +3,7 @@
 import os
 import time
 
-from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox,
+from PySide6.QtWidgets import (QLabel, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox,
                                QFileDialog, QFormLayout, QHBoxLayout, QLineEdit, QMainWindow,
                                QMessageBox, QPushButton, QSpinBox, QTextBrowser, QVBoxLayout, QWidget)
 
@@ -27,6 +27,8 @@ class ReportWindow(QMainWindow):
         row.addWidget(b_html)
         row.addWidget(b_pdf)
         lay.addLayout(row)
+        self.session_label = QLabel("")
+        lay.addWidget(self.session_label)
         self.view = QTextBrowser()
         lay.addWidget(self.view)
         self.setCentralWidget(w)
@@ -40,7 +42,7 @@ class ReportWindow(QMainWindow):
         cur = self.get_current()
         if cur is not None:
             self.combo.addItem(f"Current session {cur.id} ({cur.outcome})", cur.id)
-        for sid, mode, started, finished, outcome in (self.store.list_sessions() if self.store else []):
+        for sid, mode, started, finished, outcome in (self.store.list_sessions(10) if self.store else []):
             if cur is None or sid != cur.id:
                 self.combo.addItem(f"{time.strftime('%Y-%m-%d %H:%M', time.localtime(started))}  "
                                    f"{sid}  {outcome}", sid)
@@ -67,6 +69,14 @@ class ReportWindow(QMainWindow):
             self.view.setHtml("<p>No session recorded yet.</p>")
         else:
             self.view.setHtml(report.build_html(self.rec, **self._kw(self.rec), pdf=True))
+            cur = self.get_current()
+            live = cur is not None and cur.id == self.rec.id
+            self.session_label.setText(
+                f"Session {self.rec.id} \u00b7 {self.rec.outcome} \u00b7 "
+                f"{time.strftime('%b %d %H:%M', time.localtime(self.rec.started))} \u00b7 "
+                + ("LIVE" if live else "ARCHIVED"))
+            self.session_label.setStyleSheet(
+                f"font-weight:600; color:{'#28D9FF' if live else '#FFD24A'};")
 
     def export(self, kind):
         if self.rec is None:

@@ -82,6 +82,7 @@ class SessionController:
         self._stop_req = self._abort_req = False
         self._current: Optional[str] = None
         self._open_prompt: Optional[S.PromptRecord] = None
+        self.collector = None                      # ScanCollector, set by the GUI
         self.on_result: Optional[Callable] = None   # (step_id, result) for the GUI viewers
 
     # ------------------------------------------------------------------
@@ -460,6 +461,12 @@ class SessionController:
         self._set_state(S.FINISHED)
 
     def _save(self):
+        if self.collector is not None and self.record is not None:
+            try:
+                self.record.scans = self.collector.references()
+                self.record.images = self.collector.image_references()
+            except Exception:  # noqa: BLE001
+                pass
         if self.store is not None and self.record is not None:
             try:
                 self.store.save(self.record)

@@ -40,10 +40,12 @@ class SessionStore:
         self._lock = threading.RLock()
         self._db = sqlite3.connect(path, check_same_thread=False)
         self._db.executescript(SCHEMA)
-        try:  # databases created before the category column existed
-            self._db.execute("ALTER TABLE log ADD COLUMN category TEXT DEFAULT ''")
-        except sqlite3.OperationalError:
-            pass
+        for sql in ("ALTER TABLE log ADD COLUMN category TEXT DEFAULT ''",
+                    "ALTER TABLE sessions ADD COLUMN images TEXT DEFAULT '[]'"):
+            try:  # databases created by older versions
+                self._db.execute(sql)
+            except sqlite3.OperationalError:
+                pass
         self._db.commit()
 
     def close(self):
@@ -54,10 +56,12 @@ class SessionStore:
         """Upsert the session and its steps; log and prompts are replaced wholesale."""
         with self._lock, self._db:
             self._db.execute(
-                "INSERT OR REPLACE INTO sessions VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                "INSERT OR REPLACE INTO sessions (id, mode, started, finished, outcome, initial_conditions, "
+                "final_conditions, selected, order_ids, scans, framework_reports, images) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
                 (rec.id, rec.mode, rec.started, rec.finished, rec.outcome,
                  _js(rec.initial_conditions), _js(rec.final_conditions), _js(rec.selected),
-                 _js(rec.order), _js(rec.scans), _js(rec.framework_reports)))
+                 _js(rec.order), _js(rec.scans), _js(rec.framework_reports), _js(rec.images)))
             self._db.executemany(
                 "INSERT OR REPLACE INTO steps VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
                 [(rec.id, s.id, s.name, s.kind, s.phase, s.status, s.started, s.ended,
@@ -74,7 +78,7 @@ class SessionStore:
                 [(rec.id, p.ts_asked, p.ts_answered, p.step_id, p.question, p.kind, p.answer)
                  for p in list(rec.prompts)])
 
-    def list_sessions(self, limit: int = 100):
+    def list_sessions(self, limit: int = 10):
         with self._lock:
             return self._db.execute(
                 "SELECT id, mode, started, finished, outcome FROM sessions "
@@ -82,14 +86,18 @@ class SessionStore:
 
     def load(self, session_id: str) -> Optional[SessionRecord]:
         with self._lock:
-            row = self._db.execute("SELECT * FROM sessions WHERE id=?", (session_id,)).fetchone()
+            row = self._db.execute(
+                "SELECT id, mode, started, finished, outcome, initial_conditions, final_conditions, "
+                "selected, order_ids, scans, framework_reports, images FROM sessions WHERE id=?",
+                (session_id,)).fetchone()
             if row is None:
                 return None
             rec = SessionRecord(id=row[0], mode=row[1], started=row[2], finished=row[3],
                                 outcome=row[4], initial_conditions=json.loads(row[5]),
                                 final_conditions=json.loads(row[6]), selected=json.loads(row[7]),
                                 order=json.loads(row[8]), scans=json.loads(row[9]),
-                                framework_reports=json.loads(row[10]))
+                                framework_reports=json.loads(row[10]),
+                                images=json.loads(row[11] or "[]"))
             for r in self._db.execute(
                     "SELECT step_id,name,kind,phase,status,started,ended,reason,quality,result,"
                     "wait_total FROM steps WHERE session_id=?", (session_id,)):

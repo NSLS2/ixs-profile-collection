@@ -1,6 +1,8 @@
 """Data Viewer panel: Scan Plot / XBPM1 Image modes (native PyQtGraph plot)."""
 
 import os
+import threading
+import time
 
 import pyqtgraph as pg
 from PySide6.QtCore import Qt, QTimer
@@ -8,7 +10,7 @@ from PySide6.QtGui import QPixmap
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QFileDialog, QFrame, QHBoxLayout, QLabel,
                                QMainWindow, QStackedWidget, QVBoxLayout)
 
-from ..scans import scan_statistics
+from ..scans import ImageData, scan_statistics, scans_from_tiled
 from . import theme
 from .base import Panel, Segmented, button, label
 
@@ -34,9 +36,13 @@ class _Stat(QFrame):
 class ScanViewer(Panel):
     """``collector`` is a :class:`alignment_gui.scans.ScanCollector`."""
 
-    def __init__(self, collector, detach=None):
+    def __init__(self, collector, detach=None, store=None, get_current=None,
+                 tiled_client=None, timeout=10.0):
         super().__init__("Data Viewer", "wave")
         self.collector = collector
+        self.store, self.get_current = store, get_current or (lambda: None)
+        self.tiled_client, self.timeout = tiled_client or (lambda: None), timeout
+        self._arch = None            # None = live; else dict(rec, scans, images, loading)
         self._all = []
         self._items = []
         self.follow = QCheckBox("Follow")
@@ -48,6 +54,18 @@ class ScanViewer(Panel):
             b.setFixedSize(34, 30)
             b.clicked.connect(detach)
             self.head.addWidget(b)
+        bar = QHBoxLayout()
+        self.session_label = label("")
+        self.session_label.setStyleSheet("font-size:13px; font-weight:600;")
+        self.picker = QComboBox()
+        self.picker.setMinimumWidth(150)
+        self.picker.setToolTip("Show the live session or one of the 10 latest stored sessions")
+        self.live_btn = button("Back to live", "tool")
+        self.live_btn.clicked.connect(self.show_live)
+        bar.addWidget(self.session_label, 1)
+        bar.addWidget(self.picker)
+        bar.addWidget(self.live_btn)
+        self.body.addLayout(bar)
         self.mode = Segmented(["Scan Plot", "XBPM1 Image"])
         self.mode.set_checked(0)
         self.mode.clicked.connect(lambda _: self._rebuild(force=True))
@@ -91,13 +109,99 @@ class ScanViewer(Panel):
             stats.addWidget(card)
             self.stat[key] = card
         self.body.addLayout(stats)
+        self.note = label("", "muted")
+        self.body.addWidget(self.note)
         self.combo.currentIndexChanged.connect(self._draw)
         self.prev.clicked.connect(lambda: self._step(-1))
         self.next.clicked.connect(lambda: self._step(+1))
         self.export.clicked.connect(self._export)
+        self.picker.activated.connect(self._picked)
+        self._fill_picker()
+        self._update_label()
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.refresh)
         self.timer.start(500)
+
+    # -- live / archived sessions ---------------------------------------------
+    def is_archived(self):
+        return self._arch is not None
+
+    def _fill_picker(self):
+        self.picker.blockSignals(True)
+        self.picker.clear()
+        self.picker.addItem("Current session", None)
+        if self.store is not None:
+            cur = self.get_current()
+            for sid, mode, started, finished, outcome in self.store.list_sessions(10):
+                if cur is not None and sid == cur.id:
+                    continue
+                self.picker.addItem(f"{time.strftime('%m-%d %H:%M', time.localtime(started))}  "
+                                    f"{sid[-6:]}  {outcome}", sid)
+        self.picker.blockSignals(False)
+
+    def _picked(self, i):
+        sid = self.picker.itemData(i)
+        self.show_live() if sid is None else self.show_archived(sid)
+
+    def show_live(self):
+        self._arch = None
+        self.follow.setEnabled(True)
+        self.follow.setChecked(True)
+        self.picker.blockSignals(True)
+        self.picker.setCurrentIndex(0)
+        self.picker.blockSignals(False)
+        self._update_label()
+        self._rebuild(force=True)
+
+    def show_archived(self, session_id):
+        """Load a stored session; scan data are rebuilt from Tiled on a worker thread."""
+        rec = self.store.load(session_id) if self.store else None
+        if rec is None:
+            return
+        arch = {"rec": rec, "scans": [], "images": [], "loading": True}
+        self._arch = arch
+        self.follow.setChecked(False)
+        self.follow.setEnabled(False)
+        images = [ImageData(d["step_id"], d["path"], d.get("note", "")) for d in rec.images]
+        arch["images"] = images
+        client = self.tiled_client()
+
+        def work():
+            try:
+                arch["scans"] = scans_from_tiled(client, rec.scans, self.timeout)
+            finally:
+                arch["loading"] = False
+
+        threading.Thread(target=work, daemon=True, name="alignment-tiled").start()
+        j = self.picker.findData(session_id)
+        if j >= 0:
+            self.picker.blockSignals(True)
+            self.picker.setCurrentIndex(j)
+            self.picker.blockSignals(False)
+        self._update_label()
+        self._rebuild(force=True)
+
+    def _update_label(self):
+        if self._arch is None:
+            rec = self.get_current()
+            txt = "Session: none yet" if rec is None else (
+                f"Session {rec.id} \u00b7 {rec.outcome} \u00b7 "
+                f"{time.strftime('%b %d %H:%M', time.localtime(rec.started))} \u00b7 LIVE")
+            colour = theme.CYAN
+        else:
+            rec = self._arch["rec"]
+            txt = (f"Session {rec.id} \u00b7 {rec.outcome} \u00b7 "
+                   f"{time.strftime('%b %d %H:%M', time.localtime(rec.started))} \u00b7 ARCHIVED"
+                   + (" \u00b7 loading from Tiled\u2026" if self._arch["loading"] else ""))
+            colour = theme.AMBER
+        self.session_label.setText(txt)
+        self.session_label.setStyleSheet(f"font-size:13px; font-weight:600; color:{colour};")
+        self.live_btn.setEnabled(self._arch is not None)
+
+    def _snapshot(self):
+        if self._arch is not None:
+            return list(self._arch["scans"]), list(self._arch["images"])
+        return self.collector.snapshot()
 
     def _is_images(self):
         return self.mode.checked() == 1
@@ -117,7 +221,8 @@ class ScanViewer(Panel):
         self._rebuild(force=False)
 
     def _rebuild(self, force):
-        scans, images = self.collector.snapshot()
+        self._update_label()
+        scans, images = self._snapshot()
         items = ([("image", i) for i in images] if self._is_images() else [("scan", s) for s in scans])
         key = [id(o) for _, o in items]
         if force or key != [id(o) for _, o in self._items]:
@@ -143,6 +248,8 @@ class ScanViewer(Panel):
             self.measured.setData([], [])
             self.fitcurve.setData([], [])
             self.peakline.hide()
+            for s in self.stat.values():
+                s.set("\u2013")
             if self._is_images():
                 self.stack.setCurrentWidget(self.image)
                 self.image.setText("No XBPM1 image")
@@ -169,7 +276,12 @@ class ScanViewer(Panel):
             self.fitcurve.setData(o.fit[0], o.fit[1])
         else:
             self.fitcurve.setData([], [])
-        st = scan_statistics(x, y)
+        archived = self.is_archived()
+        st = (o.saved_stats or {}) if archived else scan_statistics(x, y)
+        self.note.setText(
+            ("Archived: saved statistics. " + ("Scan data unavailable in Tiled." if o.unavailable else
+                                               "Points rebuilt from Tiled."))
+            if archived else "Statistics are computed from the measured points (informational).")
         fmt = {"peak": "{:.3f}", "fwhm": "{:.3f}", "max": "{:,.0f}"}
         for k, card in self.stat.items():
             card.set(fmt[k].format(st[k]) if k in st else "\u2013")
@@ -194,9 +306,9 @@ class ScanViewer(Panel):
 class ScanWindow(QMainWindow):
     """Independent, resizable scan plotting window (for a second monitor)."""
 
-    def __init__(self, collector):
+    def __init__(self, collector, **kw):
         super().__init__()
         self.setWindowTitle("Scan Viewer")
-        self.viewer = ScanViewer(collector)
+        self.viewer = ScanViewer(collector, **kw)
         self.setCentralWidget(self.viewer)
         self.resize(800, 600)

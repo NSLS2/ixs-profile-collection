@@ -37,6 +37,7 @@ class MainWindow(QMainWindow):
         self.settings, self.backend, self.store = settings, backend, store
         self.controller = SessionController(backend, settings, store)
         self.collector = ScanCollector(lambda: self.controller._current)
+        self.controller.collector = self.collector
         self._token = backend.subscribe(self.collector)
         self.controller.on_result = lambda sid, res: self.collector.add_result(
             sid, res, settings.report_dir)
@@ -52,7 +53,9 @@ class MainWindow(QMainWindow):
         self.controls = ControlsPanel()
         self.operator = OperatorPanel()
         self.log = LogPanel()
-        self.viewer = ScanViewer(self.collector, detach=self.open_scan_window)
+        self._viewer_kw = dict(store=store, get_current=lambda: self.controller.record,
+                               tiled_client=backend.tiled_client)
+        self.viewer = ScanViewer(self.collector, detach=self.open_scan_window, **self._viewer_kw)
         self.notes = NotificationArea()
         self.report_win = ReportWindow(store, self.collector, lambda: self.controller.record, settings)
 
@@ -154,6 +157,7 @@ class MainWindow(QMainWindow):
                                   "Open Alignment Report for the full report.", level)
                 self.operator.clear()
                 c.reset()
+                self.viewer._fill_picker()
 
     def _sync_prompt(self):
         req = self.controller.broker.pending
@@ -198,6 +202,7 @@ class MainWindow(QMainWindow):
                                     f"Prerequisite warnings:\n\n{msg}\n\nStart anyway?") != QMessageBox.Yes:
                 return
         self.collector.clear()
+        self.viewer.show_live()
         self.log.reset([s.id for s in steps])
         self._call(lambda: c.start(steps, interactive=self.status.mode() == "interactive"))
 
@@ -213,7 +218,7 @@ class MainWindow(QMainWindow):
             self.operator.error.setText(str(exc))
 
     def open_scan_window(self):
-        w = ScanWindow(self.collector)
+        w = ScanWindow(self.collector, **self._viewer_kw)
         self._windows.append(w)
         w.show()
 

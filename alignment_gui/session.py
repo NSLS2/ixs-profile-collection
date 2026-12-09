@@ -87,7 +87,8 @@ class SessionRecord:
     order: list = field(default_factory=list)      # catalog order of ids
     log: list = field(default_factory=list)
     prompts: list = field(default_factory=list)
-    scans: list = field(default_factory=list)      # dicts: uid, step_id, plan, summary
+    scans: list = field(default_factory=list)      # reference dicts (see ScanCollector.references)
+    images: list = field(default_factory=list)     # dicts: step_id, path, note
     framework_reports: list = field(default_factory=list)
 
     def selected_records(self):

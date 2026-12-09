@@ -90,17 +90,28 @@ def build_html(rec: S.SessionRecord, scans=None, report_dir="", images=None, pdf
     h.append("<h2>Scan statistics and data references</h2>")
     if scans:
         from .scans import scan_statistics
-        h.append("<table><tr><th>Scan</th><th>Step</th><th>Run uid</th><th>Points</th>"
-                 "<th>Peak</th><th>COM</th><th>FWHM</th><th>Max</th></tr>")
+        refs = []
         for sc in scans:
             x, y = sc.curve()
-            st = scan_statistics(x, y)
+            refs.append({"plan": sc.title, "step_id": sc.step_id, "uid": sc.uid,
+                         "stats": scan_statistics(x, y)})
+        note = ("Statistics are computed from the measured points for information; "
+                "alignment criteria are those of the alignment plans.")
+    else:       # archived session: values saved with the session record
+        refs = [{"plan": f"{r.get('plan', 'scan')} (#{r.get('scan_id')})",
+                 "step_id": r.get("step_id"), "uid": r.get("uid"), "stats": r.get("stats") or {}}
+                for r in rec.scans]
+        note = "Statistics are the values saved with the session."
+    if refs:
+        h.append("<table><tr><th>Scan</th><th>Step</th><th>Run uid</th><th>Points</th>"
+                 "<th>Peak</th><th>COM</th><th>FWHM</th><th>Max</th></tr>")
+        for r in refs:
+            st = r["stats"]
             f = lambda k: esc(f"{st[k]:.4g}") if k in st else ""  # noqa: E731
-            h.append(f"<tr><td>{esc(sc.title)}</td><td>{esc(sc.step_id)}</td><td>{esc(sc.uid)}</td>"
+            h.append(f"<tr><td>{esc(r['plan'])}</td><td>{esc(r['step_id'])}</td><td>{esc(r['uid'])}</td>"
                      f"<td>{f('points')}</td><td>{f('peak')}</td><td>{f('com')}</td>"
                      f"<td>{f('fwhm')}</td><td>{f('max')}</td></tr>")
-        h.append("</table><p><i>Statistics are computed from the measured points for "
-                 "information; alignment criteria are those of the alignment plans.</i></p>")
+        h.append(f"</table><p><i>{esc(note)}</i></p>")
     else:
         h.append("<p>No scan data recorded in this session.</p>")
 
@@ -112,7 +123,9 @@ def build_html(rec: S.SessionRecord, scans=None, report_dir="", images=None, pdf
     else:
         h.append("<p>No historical comparison was returned by the executed procedures.</p>")
 
-    imgs = list(images or [])
+    from .scans import ImageData
+    imgs = list(images or []) or [ImageData(d['step_id'], d['path'], d.get('note', ''))
+                                  for d in rec.images]
     if imgs:
         h.append("<h2>XBPM1 images</h2>")
         for im in imgs:

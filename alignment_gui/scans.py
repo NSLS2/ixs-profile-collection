@@ -30,6 +30,8 @@ class ScanData:
     done: bool = False
     exit_status: str = ""
     fit: Optional[tuple] = None        # (x array, y array, label)
+    unavailable: bool = False          # rebuilt from Tiled but the data could not be read
+    saved_stats: Optional[dict] = None  # statistics stored with the session (archived scans)
 
     @property
     def title(self) -> str:
@@ -100,6 +102,51 @@ def display_fit(x, y):
         return xf, model.eval(res.params, x=xf), "Gaussian (display)"
     except Exception:
         return None
+
+
+def _stats_of(sc) -> dict:
+    x, y = sc.curve()
+    return scan_statistics(x, y)
+
+
+def scans_from_tiled(client, refs, timeout=10.0):
+    """Rebuild :class:`ScanData` for saved scan references from a Tiled client.
+
+    Read-only. A run that cannot be fetched in ``timeout`` seconds (or at all) yields
+    a ScanData with ``unavailable=True`` and the saved statistics. Never raises.
+    """
+    out = []
+    for ref in refs:
+        sc = ScanData(ref.get("uid", ""), ref.get("scan_id"), ref.get("plan", "scan"),
+                      ref.get("step_id"), ref.get("started") or 0, ref.get("x_name", ""),
+                      [ref["y_name"]] if ref.get("y_name") else [], done=True,
+                      exit_status=ref.get("exit_status", ""), saved_stats=ref.get("stats") or {})
+        result = {}
+
+        def work(ref=ref, result=result):
+            try:
+                run = client[ref["uid"]]
+                df = run["primary"]["data"].read()
+                result["df"] = df
+            except Exception as exc:  # noqa: BLE001
+                result["err"] = exc
+
+        if client is not None:
+            th = threading.Thread(target=work, daemon=True)
+            th.start()
+            th.join(timeout)
+        df = result.get("df")
+        try:
+            if df is None or sc.x_name not in df or not sc.y_names or sc.y_names[0] not in df:
+                raise KeyError("data not available")
+            sc.xs = [float(v) for v in df[sc.x_name]]
+            sc.ys = {sc.y_names[0]: [float(v) for v in df[sc.y_names[0]]]}
+            if len(sc.xs) >= 5 and sc.exit_status == "success":
+                sc.fit = display_fit(*sc.curve())
+        except Exception:  # noqa: BLE001
+            sc.unavailable = True
+        out.append(sc)
+    return out
 
 
 class ScanCollector:
@@ -188,6 +235,22 @@ class ScanCollector:
             with self._lock:
                 self.images.append(ImageData(step_id, str(result["image_path"]),
                                              str(result.get("image_note") or "")))
+
+    def references(self) -> list:
+        """Serialisable scan references (uid, ids, plan, time, names, stats) for storage."""
+        with self._lock:
+            out = []
+            for sc in self.scans:
+                out.append({"uid": sc.uid, "scan_id": sc.scan_id, "step_id": sc.step_id,
+                            "plan": sc.plan, "started": sc.started, "x_name": sc.x_name,
+                            "y_name": sc.y_names[0] if sc.y_names else "",
+                            "exit_status": sc.exit_status, "points": len(sc.xs),
+                            "fit": sc.fit is not None, "stats": _stats_of(sc)})
+            return out
+
+    def image_references(self) -> list:
+        with self._lock:
+            return [{"step_id": i.step_id, "path": i.path, "note": i.note} for i in self.images]
 
     def snapshot(self):
         with self._lock:
