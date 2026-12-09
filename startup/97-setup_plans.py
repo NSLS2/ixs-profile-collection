@@ -2440,3 +2440,33 @@ def Beamline_Setup_report(which=-1, show=True, report_dir=BEAMLINE_SETUP_REPORT_
                 print('No browser could be started; open the html file by hand.')
         except Exception as exc:
             print(f'Could not open a browser: {exc!r}')
+
+
+def run_alignment_gui(mock=False):
+    """Open the IXS Beamline Alignment Manager. Usage: run_alignment_gui().
+
+    mock=True uses simulated steps (no hardware motion). A second call raises
+    the existing window instead of opening another.
+    """
+    import sys
+    ip = get_ipython()  # noqa: F821  (IPython builtin)
+    candidates = []
+    if ip is not None:
+        candidates.append(str(ip.profile_dir.location))
+    candidates.append(os.getcwd())
+    root = next((c for c in candidates
+                 if os.path.isdir(os.path.join(c, 'alignment_gui'))), None)
+    if root is None:
+        raise RuntimeError(f'alignment_gui folder not found in {candidates}')
+    if root not in sys.path:
+        sys.path.insert(0, root)
+    if ip is not None:
+        ip.run_line_magic('gui', 'qt')
+    from alignment_gui import launch
+    w = globals().get('_alignment_window')
+    if w is not None and w.isVisible():
+        w.raise_()
+        w.activateWindow()
+        return w
+    globals()['_alignment_window'] = launch(RE, ns=globals(), mock=mock)  # noqa: F821
+    return globals()['_alignment_window']
